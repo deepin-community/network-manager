@@ -1,3 +1,9 @@
+network-manager (1.44.2-7deepin14) unstable; urgency=medium
+
+  * add network-manager.conf
+
+ -- caixiangrong <caixiangrong@uniontech.com>  Wed, 16 Dec 2026 16:06:36 +0800
+
 network-manager (1.44.2-7deepin13) unstable; urgency=medium
 
   * Rebuild with LTO enabled (dpkg vendor feature optimize/lto).

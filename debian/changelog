@@ -1,3 +1,9 @@
+network-manager (1.44.2-7deepin15) unstable; urgency=medium
+
+  * feat: add keyfile crypto D-Bus backend
+
+ -- caixiangrong <caixiangrong@uniontech.com>  Thu, 17 Dec 2026 15:00:00 +0800
+
 network-manager (1.44.2-7deepin14) unstable; urgency=medium
 
   * add network-manager.conf

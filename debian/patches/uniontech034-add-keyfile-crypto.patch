@@ -1,0 +1,1549 @@
+Index: network-manager/Makefile.am
+===================================================================
+--- network-manager.orig/Makefile.am
++++ network-manager/Makefile.am
+@@ -2738,6 +2738,10 @@ src_core_libNetworkManager_la_SOURCES =
+ 	src/core/settings/plugins/keyfile/nms-keyfile-utils.h \
+ 	src/core/settings/plugins/keyfile/nms-keyfile-writer.c \
+ 	src/core/settings/plugins/keyfile/nms-keyfile-writer.h \
++	src/core/settings/plugins/keyfile/nms-keyfile-crypto.c \
++	src/core/settings/plugins/keyfile/nms-keyfile-crypto.h \
++	src/core/settings/plugins/keyfile/nms-keyfile-crypto-dbus.c \
++	src/core/settings/plugins/keyfile/nms-keyfile-crypto-dbus.h \
+ 	\
+ 	src/core/supplicant/nm-supplicant-config.c \
+ 	src/core/supplicant/nm-supplicant-config.h \
+Index: network-manager/data/org.freedesktop.NetworkManager.policy.in.in
+===================================================================
+--- network-manager.orig/data/org.freedesktop.NetworkManager.policy.in.in
++++ network-manager/data/org.freedesktop.NetworkManager.policy.in.in
+@@ -142,6 +142,26 @@
+     </defaults>
+   </action>
+ 
++  <action id="org.freedesktop.NetworkManager.settings.get-secrets.own">
++    <description>Get network connection secrets</description>
++    <message>Authentication is required to view the network password</message>
++    <defaults>
++      <allow_any>auth_self_keep</allow_any>
++      <allow_inactive>auth_self_keep</allow_inactive>
++      <allow_active>auth_self_keep</allow_active>
++    </defaults>
++  </action>
++
++  <action id="org.freedesktop.NetworkManager.settings.get-secrets">
++    <description>Get network connection secrets</description>
++    <message>Authentication is required to view the network password</message>
++    <defaults>
++      <allow_any>auth_admin_keep</allow_any>
++      <allow_inactive>auth_admin_keep</allow_inactive>
++      <allow_active>auth_admin_keep</allow_active>
++    </defaults>
++  </action>
++
+   <action id="org.freedesktop.NetworkManager.checkpoint-rollback">
+     <description>Perform a checkpoint or rollback of interfaces configuration</description>
+     <message>System policy prevents the creation of a checkpoint or its rollback</message>
+Index: network-manager/po/zh_CN.po
+===================================================================
+--- network-manager.orig/po/zh_CN.po
++++ network-manager/po/zh_CN.po
+@@ -150,6 +150,14 @@ msgid ""
+ msgstr "系统策略阻止修改持久性全局 DNS 配置"
+ 
+ #: data/org.freedesktop.NetworkManager.policy.in.in:146
++msgid "Get network connection secrets"
++msgstr "获取网络连接密钥"
++
++#: data/org.freedesktop.NetworkManager.policy.in.in:147
++msgid "Authentication is required to view the network password"
++msgstr "查看网络密码需要认证"
++
++#: data/org.freedesktop.NetworkManager.policy.in.in:157
+ msgid "Perform a checkpoint or rollback of interfaces configuration"
+ msgstr "执行接口配置的检查点或回滚"
+ 
+Index: network-manager/src/core/meson.build
+===================================================================
+--- network-manager.orig/src/core/meson.build
++++ network-manager/src/core/meson.build
+@@ -134,6 +134,8 @@ libNetworkManager = static_library(
+     'settings/plugins/keyfile/nms-keyfile-storage.c',
+     'settings/plugins/keyfile/nms-keyfile-utils.c',
+     'settings/plugins/keyfile/nms-keyfile-writer.c',
++    'settings/plugins/keyfile/nms-keyfile-crypto.c',
++    'settings/plugins/keyfile/nms-keyfile-crypto-dbus.c',
+     'settings/nm-agent-manager.c',
+     'settings/nm-secret-agent.c',
+     'settings/nm-settings.c',
+Index: network-manager/src/core/nm-config.c
+===================================================================
+--- network-manager.orig/src/core/nm-config.c
++++ network-manager/src/core/nm-config.c
+@@ -880,7 +880,15 @@ static const ConfigGroup config_groups[]
+         .keys  = NM_MAKE_STRV(NM_CONFIG_KEYFILE_KEY_KEYFILE_HOSTNAME,
+                              NM_CONFIG_KEYFILE_KEY_KEYFILE_PATH,
+                              NM_CONFIG_KEYFILE_KEY_KEYFILE_RENAME,
+-                             NM_CONFIG_KEYFILE_KEY_KEYFILE_UNMANAGED_DEVICES, ),
++                             NM_CONFIG_KEYFILE_KEY_KEYFILE_UNMANAGED_DEVICES,
++                             NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_TIMEOUT,
++                             NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_SERVICE,
++                             NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_PATH,
++                             NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_INTERFACE,
++                             NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_METHOD_SET,
++                             NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_METHOD_GET,
++                             NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_METHOD_DELETE,
++                             NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_METHOD_LIST_NAME, ),
+     },
+     {
+         .group = NM_CONFIG_KEYFILE_GROUP_IFUPDOWN,
+Index: network-manager/src/core/settings/nm-settings-connection.c
+===================================================================
+--- network-manager.orig/src/core/settings/nm-settings-connection.c
++++ network-manager/src/core/settings/nm-settings-connection.c
+@@ -1540,6 +1540,14 @@ update_auth_cb(NMSettingsConnection  *se
+                     NULL,
+                     self);
+         }
++    } else {
++        gs_unref_object NMConnection *connection = NULL;
++
++        connection =
++            nm_simple_connection_new_clone(nm_settings_connection_get_connection(self));
++        if (priv->agent_secrets)
++            nm_connection_update_secrets(connection, NULL, priv->agent_secrets, NULL);
++        info->new_settings = g_steal_pointer(&connection);
+     }
+ 
+     if (info->new_settings) {
+@@ -1909,6 +1917,53 @@ get_modify_permission_basic(NMSettingsCo
+ }
+ 
+ static void
++_check_secret_has_agent_owned(NMSetting    *setting,
++                              const char   *key,
++                              const GValue *value,
++                              GParamFlags   flags,
++                              gpointer      user_data)
++{
++    NMSettingSecretFlags secret_flags;
++    gboolean            *has_agent_owned = user_data;
++
++    if (*has_agent_owned)
++        return;
++
++    if (!(flags & NM_SETTING_PARAM_SECRET))
++        return;
++
++    if (nm_setting_get_secret_flags(setting, key, &secret_flags, NULL)) {
++        if (NM_FLAGS_HAS(secret_flags, NM_SETTING_SECRET_FLAG_AGENT_OWNED))
++            *has_agent_owned = TRUE;
++    }
++}
++
++static const char *
++get_secrets_permission_basic(NMSettingsConnection *self, const char *setting_name)
++{
++    NMConnection *connection;
++    NMSetting    *setting;
++    gboolean      has_agent_owned = FALSE;
++
++    /* AGENT_OWNED secrets are fetched with self auth, others require admin auth. */
++    connection = nm_settings_connection_get_connection(self);
++
++    if (setting_name && setting_name[0]) {
++        setting = nm_connection_get_setting_by_name(connection, setting_name);
++        if (setting) {
++            nm_setting_enumerate_values(setting,
++                                        _check_secret_has_agent_owned,
++                                        &has_agent_owned);
++        }
++    }
++
++    if (has_agent_owned)
++        return NM_AUTH_PERMISSION_SETTINGS_GET_SECRETS_OWN;
++
++    return NM_AUTH_PERMISSION_SETTINGS_GET_SECRETS;
++}
++
++static void
+ impl_settings_connection_delete(NMDBusObject                      *obj,
+                                 const NMDBusInterfaceInfoExtended *interface_info,
+                                 const NMDBusMethodInfoExtended    *method_info,
+@@ -2015,7 +2070,7 @@ impl_settings_connection_get_secrets(NMD
+     auth_start(self,
+                invocation,
+                subject,
+-               get_modify_permission_basic(self),
++               get_secrets_permission_basic(self, setting_name),
+                dbus_get_secrets_auth_cb,
+                g_strdup(setting_name));
+ }
+Index: network-manager/src/core/settings/plugins/keyfile/nms-keyfile-crypto-dbus.c
+===================================================================
+--- /dev/null
++++ network-manager/src/core/settings/plugins/keyfile/nms-keyfile-crypto-dbus.c
+@@ -0,0 +1,279 @@
++// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: GPL-2.0+
++
++#include "src/core/nm-default-daemon.h"
++
++#include <string.h>
++
++#include "nms-keyfile-crypto-dbus.h"
++
++/*****************************************************************************/
++
++#define NMS_KEYFILE_CRYPTO_DBUS_TIMEOUT_DEFAULT_MS 3000
++
++#define _NMLOG_DOMAIN      LOGD_SETTINGS
++#define _NMLOG_PREFIX_NAME "crypto-dbus"
++
++#define _NMLOG(level, ...) \
++    nm_log((level), _NMLOG_DOMAIN, NULL, NULL, \
++           "%s: " _NM_UTILS_MACRO_FIRST(__VA_ARGS__), \
++           _NMLOG_PREFIX_NAME ": " \
++           _NM_UTILS_MACRO_REST(__VA_ARGS__))
++
++/*****************************************************************************/
++
++NmsKeyfileCryptoDbusCtx *
++nms_keyfile_crypto_dbus_ctx_new(void)
++{
++    NmsKeyfileCryptoDbusCtx *ctx;
++
++    ctx = g_slice_new0(NmsKeyfileCryptoDbusCtx);
++    ctx->timeout_ms = NMS_KEYFILE_CRYPTO_DBUS_TIMEOUT_DEFAULT_MS;
++    return ctx;
++}
++
++void
++nms_keyfile_crypto_dbus_ctx_free(NmsKeyfileCryptoDbusCtx *ctx)
++{
++    if (!ctx)
++        return;
++
++    g_clear_object(&ctx->proxy);
++    g_free(ctx->service);
++    g_free(ctx->path);
++    g_free(ctx->interface);
++    g_free(ctx->method_set);
++    g_free(ctx->method_get);
++    g_free(ctx->method_delete);
++    g_free(ctx->method_list_name);
++
++    g_slice_free(NmsKeyfileCryptoDbusCtx, ctx);
++}
++
++void
++nms_keyfile_crypto_dbus_ctx_set_service(NmsKeyfileCryptoDbusCtx *ctx,
++                                        const char *service,
++                                        const char *path,
++                                        const char *interface,
++                                        const char *method_set,
++                                        const char *method_get,
++                                        const char *method_delete,
++                                        const char *method_list_name)
++{
++    if (!ctx)
++        return;
++
++    if (service) {
++        g_free(ctx->service);
++        ctx->service = g_strdup(service);
++    }
++    if (path) {
++        g_free(ctx->path);
++        ctx->path = g_strdup(path);
++    }
++    if (interface) {
++        g_free(ctx->interface);
++        ctx->interface = g_strdup(interface);
++    }
++    if (method_set) {
++        g_free(ctx->method_set);
++        ctx->method_set = g_strdup(method_set);
++    }
++    if (method_get) {
++        g_free(ctx->method_get);
++        ctx->method_get = g_strdup(method_get);
++    }
++    if (method_delete) {
++        g_free(ctx->method_delete);
++        ctx->method_delete = g_strdup(method_delete);
++    }
++    if (method_list_name) {
++        g_free(ctx->method_list_name);
++        ctx->method_list_name = g_strdup(method_list_name);
++    }
++}
++
++gboolean
++nms_keyfile_crypto_dbus_init(NmsKeyfileCryptoDbusCtx *ctx)
++{
++    gs_free_error GError *error = NULL;
++
++    if (!ctx)
++        return FALSE;
++
++    if (ctx->proxy)
++        return TRUE;
++
++    ctx->proxy = g_dbus_proxy_new_for_bus_sync(G_BUS_TYPE_SYSTEM,
++                                               G_DBUS_PROXY_FLAGS_NONE,
++                                               NULL,
++                                               ctx->service,
++                                               ctx->path,
++                                               ctx->interface,
++                                               NULL,
++                                               &error);
++    if (!ctx->proxy) {
++        _LOGW("failed to create D-Bus proxy for %s: %s",
++              ctx->service, error->message);
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
++void
++nms_keyfile_crypto_dbus_ctx_set_timeout(NmsKeyfileCryptoDbusCtx *ctx, gint64 timeout_ms)
++{
++    if (ctx)
++        ctx->timeout_ms = timeout_ms > 0 ? timeout_ms : NMS_KEYFILE_CRYPTO_DBUS_TIMEOUT_DEFAULT_MS;
++}
++
++/*****************************************************************************/
++/* D-Bus method wrappers                                                     */
++/*****************************************************************************/
++
++gboolean
++nms_keyfile_crypto_dbus_set(NmsKeyfileCryptoDbusCtx *ctx,
++                            const char *name,
++                            const uint8_t *data,
++                            size_t data_len,
++                            GError **error)
++{
++    gs_unref_variant GVariant *result = NULL;
++    GVariant *param;
++
++    if (!ctx || !ctx->proxy || !name) {
++        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
++                            "invalid arguments");
++        return FALSE;
++    }
++
++    param = g_variant_new("(s@ay)",
++                          name,
++                          g_variant_new_from_data(G_VARIANT_TYPE_BYTESTRING,
++                                                  data, data_len,
++                                                  TRUE,
++                                                  NULL, NULL));
++
++    result = g_dbus_proxy_call_sync(ctx->proxy,
++                                    ctx->method_set,
++                                    param,
++                                    G_DBUS_CALL_FLAGS_NONE,
++                                    ctx->timeout_ms,
++                                    NULL,
++                                    error);
++    if (!result) {
++        _LOGW("%s('%s') failed: %s", ctx->method_set, name,
++              error && *error ? (*error)->message : "unknown");
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
++gboolean
++nms_keyfile_crypto_dbus_get(NmsKeyfileCryptoDbusCtx *ctx,
++                            const char *name,
++                            uint8_t **out_data,
++                            size_t *out_len,
++                            GError **error)
++{
++    gs_unref_variant GVariant *result = NULL;
++    GVariant *data_variant = NULL;
++    gsize data_len = 0;
++    const uint8_t *data_ptr = NULL;
++
++    if (!ctx || !ctx->proxy || !name || !out_data || !out_len) {
++        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
++                            "invalid arguments");
++        return FALSE;
++    }
++
++    result = g_dbus_proxy_call_sync(ctx->proxy,
++                                    ctx->method_get,
++                                    g_variant_new("(s)", name),
++                                    G_DBUS_CALL_FLAGS_NONE,
++                                    ctx->timeout_ms,
++                                    NULL,
++                                    error);
++    if (!result) {
++        _LOGW("%s('%s') failed: %s", ctx->method_get, name,
++              error && *error ? (*error)->message : "unknown");
++        return FALSE;
++    }
++
++    g_variant_get(result, "(@ay)", &data_variant);
++    data_ptr = g_variant_get_fixed_array(data_variant, &data_len, sizeof(uint8_t));
++
++    if (data_len > 0 && data_ptr)
++        *out_data = nm_memdup(data_ptr, data_len);
++    else {
++        *out_data = NULL;
++        data_len = 0;
++    }
++
++    *out_len = data_len;
++    g_variant_unref(data_variant);
++
++    return TRUE;
++}
++
++gboolean
++nms_keyfile_crypto_dbus_delete(NmsKeyfileCryptoDbusCtx *ctx,
++                               const char *name,
++                               GError **error)
++{
++    gs_unref_variant GVariant *result = NULL;
++
++    if (!ctx || !ctx->proxy || !name) {
++        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
++                            "invalid arguments");
++        return FALSE;
++    }
++
++    result = g_dbus_proxy_call_sync(ctx->proxy,
++                                    ctx->method_delete,
++                                    g_variant_new("(s)", name),
++                                    G_DBUS_CALL_FLAGS_NONE,
++                                    ctx->timeout_ms,
++                                    NULL,
++                                    error);
++    if (!result) {
++        _LOGW("%s('%s') failed: %s", ctx->method_delete, name,
++              error && *error ? (*error)->message : "unknown");
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
++char **
++nms_keyfile_crypto_dbus_list_name(NmsKeyfileCryptoDbusCtx *ctx,
++                                  GError **error)
++{
++    gs_unref_variant GVariant *result = NULL;
++    char **names = NULL;
++
++    if (!ctx || !ctx->proxy) {
++        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
++                            "invalid arguments");
++        return NULL;
++    }
++
++    result = g_dbus_proxy_call_sync(ctx->proxy,
++                                    ctx->method_list_name,
++                                    NULL,
++                                    G_DBUS_CALL_FLAGS_NONE,
++                                    ctx->timeout_ms,
++                                    NULL,
++                                    error);
++    if (!result) {
++        _LOGW("%s() failed: %s", ctx->method_list_name,
++              error && *error ? (*error)->message : "unknown");
++        return NULL;
++    }
++
++    g_variant_get(result, "(^as)", &names);
++
++    return names;
++}
+Index: network-manager/src/core/settings/plugins/keyfile/nms-keyfile-crypto-dbus.h
+===================================================================
+--- /dev/null
++++ network-manager/src/core/settings/plugins/keyfile/nms-keyfile-crypto-dbus.h
+@@ -0,0 +1,65 @@
++// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: GPL-2.0+
++
++#ifndef __NMS_KEYFILE_CRYPTO_DBUS_H__
++#define __NMS_KEYFILE_CRYPTO_DBUS_H__
++
++#include <glib.h>
++#include <gio/gio.h>
++
++#include <stdint.h>
++#include <stddef.h>
++
++/*****************************************************************************/
++
++typedef struct _NmsKeyfileCryptoDbusCtx NmsKeyfileCryptoDbusCtx;
++
++struct _NmsKeyfileCryptoDbusCtx {
++    GDBusProxy *proxy;
++    gint64      timeout_ms;
++    char       *service;
++    char       *path;
++    char       *interface;
++    char       *method_set;
++    char       *method_get;
++    char       *method_delete;
++    char       *method_list_name;
++};
++
++NmsKeyfileCryptoDbusCtx *nms_keyfile_crypto_dbus_ctx_new(void);
++
++void nms_keyfile_crypto_dbus_ctx_free(NmsKeyfileCryptoDbusCtx *ctx);
++
++void nms_keyfile_crypto_dbus_ctx_set_service(NmsKeyfileCryptoDbusCtx *ctx,
++                                             const char *service,
++                                             const char *path,
++                                             const char *interface,
++                                             const char *method_set,
++                                             const char *method_get,
++                                             const char *method_delete,
++                                             const char *method_list_name);
++
++gboolean nms_keyfile_crypto_dbus_init(NmsKeyfileCryptoDbusCtx *ctx);
++
++void nms_keyfile_crypto_dbus_ctx_set_timeout(NmsKeyfileCryptoDbusCtx *ctx, gint64 timeout_ms);
++
++gboolean nms_keyfile_crypto_dbus_set(NmsKeyfileCryptoDbusCtx *ctx,
++                                     const char *name,
++                                     const uint8_t *data,
++                                     size_t data_len,
++                                     GError **error);
++
++gboolean nms_keyfile_crypto_dbus_get(NmsKeyfileCryptoDbusCtx *ctx,
++                                     const char *name,
++                                     uint8_t **out_data,
++                                     size_t *out_len,
++                                     GError **error);
++
++gboolean nms_keyfile_crypto_dbus_delete(NmsKeyfileCryptoDbusCtx *ctx,
++                                        const char *name,
++                                        GError **error);
++
++char **nms_keyfile_crypto_dbus_list_name(NmsKeyfileCryptoDbusCtx *ctx,
++                                         GError **error);
++
++#endif /* __NMS_KEYFILE_CRYPTO_DBUS_H__ */
+Index: network-manager/src/core/settings/plugins/keyfile/nms-keyfile-crypto.c
+===================================================================
+--- /dev/null
++++ network-manager/src/core/settings/plugins/keyfile/nms-keyfile-crypto.c
+@@ -0,0 +1,630 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++ *
++ * Secret field traversal and encrypt/decrypt dispatch for keyfile plugin.
++ */
++
++#include "src/core/nm-default-daemon.h"
++
++#include "nms-keyfile-crypto.h"
++
++#include "nms-keyfile-crypto-dbus.h"
++#include "nm-setting.h"
++#include "nm-setting-vpn.h"
++#include "nm-config.h"
++
++#define _NMLOG_DOMAIN      LOGD_SETTINGS
++#define _NMLOG_PREFIX_NAME "keyfile-crypto"
++
++/*****************************************************************************/
++
++#define _NMLOG(level, ...) \
++    nm_log((level), _NMLOG_DOMAIN, NULL, NULL, \
++           "%s: " _NM_UTILS_MACRO_FIRST(__VA_ARGS__), \
++           _NMLOG_PREFIX_NAME \
++           _NM_UTILS_MACRO_REST(__VA_ARGS__))
++
++/*****************************************************************************/
++
++/* Mirrors dde-daemon secret_agent.go secretSettingKeys. VPN secrets are
++ * handled separately via nm_setting_vpn_get_num_secrets(). */
++static const struct {
++    const char *setting;
++    const char *key;
++} secret_keys[] = {
++    { "802-11-wireless-security", "psk" },
++    { "802-11-wireless-security", "wep-key0" },
++    { "802-11-wireless-security", "wep-key1" },
++    { "802-11-wireless-security", "wep-key2" },
++    { "802-11-wireless-security", "wep-key3" },
++    { "802-11-wireless-security", "leap-password" },
++
++    { "802-1x", "password" },
++    { "802-1x", "password-raw" },
++    { "802-1x", "ca-cert-password" },
++    { "802-1x", "client-cert-password" },
++    { "802-1x", "phase2-ca-cert-password" },
++    { "802-1x", "phase2-client-cert-password" },
++    { "802-1x", "private-key-password" },
++    { "802-1x", "phase2-private-key-password" },
++    { "802-1x", "pin" },
++
++    { "pppoe", "password" },
++
++    { "gsm", "password" },
++    { "gsm", "pin" },
++
++    { "cdma", "password" },
++
++    { NULL, NULL }
++};
++
++typedef struct {
++    gboolean is_vpn;
++    char *setting;
++    char *key;
++    char *value;
++} SecretEntry;
++
++static void
++_secret_entry_free(gpointer data)
++{
++    SecretEntry *e = data;
++
++    if (!e)
++        return;
++    g_free(e->setting);
++    g_free(e->key);
++    g_free(e->value);
++    g_slice_free(SecretEntry, e);
++}
++
++static SecretEntry *
++_secret_entry_new(gboolean is_vpn, const char *setting, const char *key, const char *value)
++{
++    SecretEntry *e = g_slice_new0(SecretEntry);
++
++    e->is_vpn = is_vpn;
++    e->setting = setting ? g_strdup(setting) : NULL;
++    e->key = g_strdup(key);
++    e->value = g_strdup(value);
++    return e;
++}
++
++static GPtrArray *
++_secret_entries_new(void)
++{
++    return g_ptr_array_new_with_free_func(_secret_entry_free);
++}
++
++static gboolean
++_is_encrypted_value(const char *value)
++{
++    return value && g_str_has_prefix(value, "ENC:");
++}
++
++static gboolean
++_is_secret_field(NMSetting *setting, const char *prop_name)
++{
++    NMSettingSecretFlags flags;
++    return nm_setting_get_secret_flags(setting, prop_name, &flags, NULL);
++}
++
++static gboolean
++_should_encrypt_secret(NMSettingSecretFlags flags)
++{
++    return !(flags & NM_SETTING_SECRET_FLAG_NOT_SAVED);
++}
++
++static char *
++_compute_dbus_key_prefix(const char *filename, const char *uuid)
++{
++    nm_auto_free_checksum GChecksum *sum = g_checksum_new(G_CHECKSUM_SHA256);
++    gs_free char *input = g_strdup_printf("%s:%s", filename, uuid);
++
++    g_checksum_update(sum, (const guchar *) input, strlen(input));
++    return g_strdup(g_checksum_get_string(sum));
++}
++
++static char *
++_get_secret_value(NMSetting *setting, const char *prop_name)
++{
++    GParamSpec *pspec;
++    GValue value = G_VALUE_INIT;
++    const char *str;
++    char *result;
++
++    pspec = g_object_class_find_property(G_OBJECT_GET_CLASS(setting), prop_name);
++    if (!pspec || G_PARAM_SPEC_VALUE_TYPE(pspec) != G_TYPE_STRING)
++        return NULL;
++
++    g_value_init(&value, G_TYPE_STRING);
++    g_object_get_property(G_OBJECT(setting), prop_name, &value);
++    str = g_value_get_string(&value);
++
++    result = str ? g_strdup(str) : NULL;
++    g_value_unset(&value);
++    return result;
++}
++
++static void
++_set_secret_value(NMSetting *setting, const char *prop_name, const char *value)
++{
++    GParamSpec *pspec;
++    GValue gvalue = G_VALUE_INIT;
++
++    pspec = g_object_class_find_property(G_OBJECT_GET_CLASS(setting), prop_name);
++    if (!pspec || G_PARAM_SPEC_VALUE_TYPE(pspec) != G_TYPE_STRING)
++        return;
++
++    g_value_init(&gvalue, G_TYPE_STRING);
++    g_value_set_string(&gvalue, value);
++    g_object_set_property(G_OBJECT(setting), prop_name, &gvalue);
++    g_value_unset(&gvalue);
++}
++
++/*****************************************************************************/
++/* CRYPTO-DBUS backend                                                       */
++/*****************************************************************************/
++
++typedef struct {
++    NMSKeyfileBackend parent;
++
++    NmsKeyfileCryptoDbusCtx *dbus_ctx;
++} NmsKeyfileBackendCryptoDbus;
++
++static void
++_crypto_dbus_cleanup(NMSKeyfileBackend *backend)
++{
++    NmsKeyfileBackendCryptoDbus *self = (NmsKeyfileBackendCryptoDbus *) backend;
++
++    if (self->dbus_ctx) {
++        nms_keyfile_crypto_dbus_ctx_free(self->dbus_ctx);
++        self->dbus_ctx = NULL;
++    }
++}
++
++static const NMSKeyfileBackendVtable crypto_dbus_vtable = {
++    .name    = "CRYPTO-DBUS",
++    .cleanup = _crypto_dbus_cleanup,
++};
++
++NMSKeyfileBackend *
++nms_keyfile_backend_crypto_dbus_new(void)
++{
++    NmsKeyfileBackendCryptoDbus *self;
++
++    self = g_slice_new0(NmsKeyfileBackendCryptoDbus);
++    self->parent.vtable = &crypto_dbus_vtable;
++    self->dbus_ctx = nms_keyfile_crypto_dbus_ctx_new();
++
++    return (NMSKeyfileBackend *) self;
++}
++
++static const char *
++_read_config_value(NMConfig *config, const char *key)
++{
++    if (!config)
++        return NULL;
++    return nm_config_data_get_value(nm_config_get_data(config),
++                                    NM_CONFIG_KEYFILE_GROUP_KEYFILE,
++                                    key,
++                                    NM_CONFIG_GET_VALUE_TYPE_SPEC);
++}
++
++static void
++_cleanup_failed_backend(NMSKeyfileCrypto *crypto,
++                        NmsKeyfileBackendCryptoDbus *crypto_dbus)
++{
++    nms_keyfile_backend_cleanup(crypto->crypto_dbus_backend);
++    g_slice_free(NmsKeyfileBackendCryptoDbus, crypto_dbus);
++    crypto->crypto_dbus_backend = NULL;
++    crypto->encryption_enabled = FALSE;
++    crypto->active_backend = NULL;
++}
++
++void
++nms_keyfile_crypto_init(NMSKeyfileCrypto *crypto, NMConfig *config)
++{
++    const char *str;
++    gint64 timeout_ms = -1;
++
++    memset(crypto, 0, sizeof(*crypto));
++
++    str = _read_config_value(config, "crypto-dbus-timeout");
++    if (str && str[0] != '\0') {
++        gint64 val = g_ascii_strtoll(str, NULL, 10);
++        if (val > 0)
++            timeout_ms = val;
++        else
++            _LOGW("invalid crypto-dbus-timeout value '%s', using default", str);
++    }
++
++    crypto->crypto_dbus_backend = nms_keyfile_backend_crypto_dbus_new();
++    {
++        NmsKeyfileBackendCryptoDbus *crypto_dbus =
++            (NmsKeyfileBackendCryptoDbus *) crypto->crypto_dbus_backend;
++
++        nms_keyfile_crypto_dbus_ctx_set_service(crypto_dbus->dbus_ctx,
++                                                _read_config_value(config, "crypto-dbus-service"),
++                                                _read_config_value(config, "crypto-dbus-path"),
++                                                _read_config_value(config, "crypto-dbus-interface"),
++                                                _read_config_value(config, "crypto-dbus-method-set"),
++                                                _read_config_value(config, "crypto-dbus-method-get"),
++                                                _read_config_value(config, "crypto-dbus-method-delete"),
++                                                _read_config_value(config,
++                                                                   "crypto-dbus-method-list-name"));
++
++        if (timeout_ms > 0)
++            nms_keyfile_crypto_dbus_ctx_set_timeout(crypto_dbus->dbus_ctx, timeout_ms);
++
++        if (!crypto_dbus->dbus_ctx->service
++            || !crypto_dbus->dbus_ctx->path
++            || !crypto_dbus->dbus_ctx->interface) {
++            _LOGW("CRYPTO-DBUS: required config missing (crypto-dbus-service/path/interface), "
++                  "running in plaintext mode");
++            _cleanup_failed_backend(crypto, crypto_dbus);
++            return;
++        }
++
++        if (!nms_keyfile_crypto_dbus_init(crypto_dbus->dbus_ctx)) {
++            _LOGW("CRYPTO-DBUS: proxy creation failed, running in plaintext mode");
++            _cleanup_failed_backend(crypto, crypto_dbus);
++            return;
++        }
++
++        crypto->active_backend = crypto->crypto_dbus_backend;
++        crypto->encryption_enabled = TRUE;
++    }
++}
++
++void
++nms_keyfile_crypto_cleanup(NMSKeyfileCrypto *crypto)
++{
++    if (crypto->crypto_dbus_backend) {
++        nms_keyfile_backend_cleanup(crypto->crypto_dbus_backend);
++        g_slice_free(NmsKeyfileBackendCryptoDbus,
++                     (NmsKeyfileBackendCryptoDbus *) crypto->crypto_dbus_backend);
++        crypto->crypto_dbus_backend = NULL;
++    }
++    crypto->active_backend = NULL;
++    crypto->encryption_enabled = FALSE;
++}
++
++static inline gboolean
++_is_crypto_dbus_backend(NMSKeyfileCrypto *crypto)
++{
++    return crypto->active_backend
++           && nm_streq(crypto->active_backend->vtable->name, "CRYPTO-DBUS");
++}
++
++/*****************************************************************************/
++
++static GPtrArray *
++_collect_plaintext_secrets(NMConnection *connection)
++{
++    GPtrArray *entries = _secret_entries_new();
++    NMSetting *setting;
++    guint i;
++
++    for (i = 0; secret_keys[i].setting; i++) {
++        setting = nm_connection_get_setting_by_name(connection, secret_keys[i].setting);
++        if (!setting)
++            continue;
++        if (!_is_secret_field(setting, secret_keys[i].key))
++            continue;
++
++        gs_free char *current = _get_secret_value(setting, secret_keys[i].key);
++        if (!current || current[0] == '\0')
++            continue;
++        if (_is_encrypted_value(current))
++            continue;
++
++        {
++            NMSettingSecretFlags flags = NM_SETTING_SECRET_FLAG_NONE;
++            nm_setting_get_secret_flags(setting, secret_keys[i].key, &flags, NULL);
++            if (!_should_encrypt_secret(flags))
++                continue;
++        }
++
++        g_ptr_array_add(entries,
++                        _secret_entry_new(FALSE, secret_keys[i].setting,
++                                          secret_keys[i].key, current));
++    }
++
++    {
++        NMSettingVpn *s_vpn = nm_connection_get_setting_vpn(connection);
++        if (s_vpn) {
++            guint num_secrets = nm_setting_vpn_get_num_secrets(s_vpn);
++            if (num_secrets > 0) {
++                guint out_length;
++                const char **keys_orig = nm_setting_vpn_get_secret_keys(s_vpn, &out_length);
++                if (keys_orig && keys_orig[0]) {
++                    guint j;
++
++                    for (j = 0; keys_orig[j]; j++) {
++                        const char *value = nm_setting_vpn_get_secret(s_vpn, keys_orig[j]);
++                        if (!value || value[0] == '\0')
++                            continue;
++                        if (_is_encrypted_value(value))
++                            continue;
++
++                        g_ptr_array_add(entries,
++                                        _secret_entry_new(TRUE, NULL, keys_orig[j], value));
++                    }
++                    g_free(keys_orig);
++                } else if (keys_orig) {
++                    g_free(keys_orig);
++                }
++            }
++        }
++    }
++
++    return entries;
++}
++
++GPtrArray *
++nms_keyfile_crypto_replace_secrets(NMConnection *connection)
++{
++    GPtrArray *entries = _collect_plaintext_secrets(connection);
++    guint i;
++
++    for (i = 0; i < entries->len; i++) {
++        SecretEntry *e = entries->pdata[i];
++
++        if (e->is_vpn) {
++            NMSettingVpn *s_vpn = nm_connection_get_setting_vpn(connection);
++
++            if (s_vpn)
++                nm_setting_vpn_add_secret(s_vpn, e->key, "ENC:CRYPTO");
++        } else {
++            NMSetting *setting =
++                nm_connection_get_setting_by_name(connection, e->setting);
++
++            if (setting)
++                _set_secret_value(setting, e->key, "ENC:CRYPTO");
++        }
++    }
++
++    return entries;
++}
++
++gboolean
++nms_keyfile_crypto_store_secrets(NMSKeyfileCrypto *crypto,
++                                 NMConnection *connection,
++                                 const char *filename,
++                                 GPtrArray *secrets,
++                                 GError **error)
++{
++    const char *uuid;
++
++    if (!crypto->encryption_enabled || !crypto->active_backend)
++        return TRUE;
++
++    uuid = nm_connection_get_uuid(connection);
++
++    if (_is_crypto_dbus_backend(crypto)) {
++        NmsKeyfileBackendCryptoDbus *crypto_dbus =
++            (NmsKeyfileBackendCryptoDbus *) crypto->active_backend;
++        gs_free char *prefix = _compute_dbus_key_prefix(filename, uuid);
++        guint i;
++
++        for (i = 0; secrets && i < secrets->len; i++) {
++            SecretEntry *e = secrets->pdata[i];
++            gs_free char *dbus_key = NULL;
++            gs_free_error GError *local = NULL;
++
++            if (e->is_vpn)
++                dbus_key = g_strdup_printf("%s:vpn:%s", prefix, e->key);
++            else
++                dbus_key = g_strdup_printf("%s:%s:%s", prefix, e->setting, e->key);
++
++            if (!nms_keyfile_crypto_dbus_set(crypto_dbus->dbus_ctx, dbus_key,
++                                             (const uint8_t *) e->value, strlen(e->value),
++                                             &local)) {
++                _LOGW("store_secrets[%s]: CRYPTO-DBUS Set('%s') failed: %s",
++                      e->key, dbus_key, local->message);
++                g_propagate_error(error, local);
++                return FALSE;
++            }
++        }
++    }
++
++    return TRUE;
++}
++
++gboolean
++nms_keyfile_crypto_decrypt_connection(NMSKeyfileCrypto *crypto,
++                                      NMConnection *connection,
++                                      const char *filename,
++                                      GError **error)
++{
++    NMSetting *setting;
++    guint i;
++
++    if (!crypto->encryption_enabled)
++        return TRUE;
++
++    if (_is_crypto_dbus_backend(crypto)) {
++        NmsKeyfileBackendCryptoDbus *crypto_dbus =
++            (NmsKeyfileBackendCryptoDbus *) crypto->active_backend;
++        const char *uuid = nm_connection_get_uuid(connection);
++        gs_free char *prefix = _compute_dbus_key_prefix(filename, uuid);
++
++        for (i = 0; secret_keys[i].setting; i++) {
++            setting = nm_connection_get_setting_by_name(connection, secret_keys[i].setting);
++            if (!setting)
++                continue;
++            if (!_is_secret_field(setting, secret_keys[i].key))
++                continue;
++
++            gs_free char *current = _get_secret_value(setting, secret_keys[i].key);
++            if (!current || !nm_streq(current, "ENC:CRYPTO"))
++                continue;
++
++            gs_free char *dbus_key = g_strdup_printf("%s:%s:%s",
++                                                     prefix,
++                                                     secret_keys[i].setting,
++                                                     secret_keys[i].key);
++            gs_free_error GError *local = NULL;
++            uint8_t *data = NULL;
++            size_t data_len = 0;
++
++            if (!nms_keyfile_crypto_dbus_get(crypto_dbus->dbus_ctx, dbus_key,
++                                             &data, &data_len, &local)) {
++                _LOGW("decrypt_connection[%s.%s]: CRYPTO-DBUS Get('%s') failed: %s",
++                      secret_keys[i].setting, secret_keys[i].key,
++                      dbus_key, local->message);
++                g_clear_error(&local);
++                continue;
++            }
++
++            gs_free char *plaintext = g_strndup((char *) data, data_len);
++            g_free(data);
++
++            _set_secret_value(setting, secret_keys[i].key, plaintext);
++        }
++
++        if (!nms_keyfile_crypto_decrypt_vpn_secrets(crypto, connection, filename, error))
++            return FALSE;
++
++        return TRUE;
++    }
++
++    return TRUE;
++}
++
++gboolean
++nms_keyfile_crypto_decrypt_vpn_secrets(NMSKeyfileCrypto *crypto,
++                                       NMConnection *connection,
++                                       const char *filename,
++                                       GError **error)
++{
++    NMSettingVpn *s_vpn;
++    guint i, num_secrets;
++    const char **secret_keys_vpn = NULL;
++    const char *uuid;
++
++    if (!crypto->encryption_enabled)
++        return TRUE;
++
++    s_vpn = nm_connection_get_setting_vpn(connection);
++    if (!s_vpn)
++        return TRUE;
++
++    uuid = nm_connection_get_uuid(connection);
++    num_secrets = nm_setting_vpn_get_num_secrets(s_vpn);
++    if (num_secrets == 0)
++        return TRUE;
++
++    /* Deep-copy keys first: nm_setting_vpn_remove_secret() frees the originals. */
++    guint out_length;
++    const char **keys_orig = nm_setting_vpn_get_secret_keys(s_vpn, &out_length);
++    if (!keys_orig || !keys_orig[0])
++        return TRUE;
++
++    secret_keys_vpn = g_new(const char *, out_length + 1);
++    for (i = 0; i < out_length; i++)
++        secret_keys_vpn[i] = g_strdup(keys_orig[i]);
++    secret_keys_vpn[out_length] = NULL;
++    g_free(keys_orig);
++
++    if (_is_crypto_dbus_backend(crypto)) {
++        NmsKeyfileBackendCryptoDbus *crypto_dbus =
++            (NmsKeyfileBackendCryptoDbus *) crypto->active_backend;
++        gs_free char *prefix = _compute_dbus_key_prefix(filename, uuid);
++
++        for (i = 0; secret_keys_vpn[i]; i++) {
++            const char *value = nm_setting_vpn_get_secret(s_vpn, secret_keys_vpn[i]);
++
++            if (!value || !nm_streq(value, "ENC:CRYPTO"))
++                continue;
++
++            gs_free char *dbus_key = g_strdup_printf("%s:vpn:%s", prefix, secret_keys_vpn[i]);
++            gs_free_error GError *local = NULL;
++            uint8_t *data = NULL;
++            size_t data_len = 0;
++
++            if (!nms_keyfile_crypto_dbus_get(crypto_dbus->dbus_ctx, dbus_key,
++                                             &data, &data_len, &local)) {
++                _LOGW("CRYPTO-DBUS Get('%s') failed for VPN secret: %s",
++                      dbus_key, local->message);
++                g_clear_error(&local);
++                continue;
++            }
++
++            gs_free char *plaintext = g_strndup((char *) data, data_len);
++            g_free(data);
++
++            if (plaintext[0] != '\0')
++                nm_setting_vpn_add_secret(s_vpn, secret_keys_vpn[i], plaintext);
++            else
++                nm_setting_vpn_remove_secret(s_vpn, secret_keys_vpn[i]);
++        }
++    }
++
++    for (i = 0; secret_keys_vpn[i]; i++)
++        g_free((char *) secret_keys_vpn[i]);
++    g_free(secret_keys_vpn);
++    return TRUE;
++}
++
++gboolean
++nms_keyfile_crypto_delete_connection_secrets(NMSKeyfileCrypto *crypto,
++                                             const char *uuid,
++                                             const char *filename)
++{
++    guint i;
++
++    if (!crypto->encryption_enabled || !crypto->active_backend || !uuid)
++        return TRUE;
++
++    if (_is_crypto_dbus_backend(crypto)) {
++        NmsKeyfileBackendCryptoDbus *crypto_dbus =
++            (NmsKeyfileBackendCryptoDbus *) crypto->active_backend;
++        gs_free char *prefix = _compute_dbus_key_prefix(filename, uuid);
++
++        for (i = 0; secret_keys[i].setting; i++) {
++            gs_free char *dbus_key = g_strdup_printf("%s:%s:%s",
++                                                     prefix,
++                                                     secret_keys[i].setting,
++                                                     secret_keys[i].key);
++            gs_free_error GError *local = NULL;
++
++            if (!nms_keyfile_crypto_dbus_delete(crypto_dbus->dbus_ctx, dbus_key, &local)) {
++                _LOGW("delete_connection_secrets: CRYPTO-DBUS Delete('%s') failed: %s",
++                      dbus_key, local->message);
++                g_clear_error(&local);
++            }
++        }
++
++        {
++            gs_free char *vpn_key = g_strdup_printf("%s:vpn:", prefix);
++            gs_free_error GError *local = NULL;
++            char **names = NULL;
++
++            names = nms_keyfile_crypto_dbus_list_name(crypto_dbus->dbus_ctx, &local);
++            if (names) {
++                for (char **p = names; *p; p++) {
++                    if (g_str_has_prefix(*p, vpn_key)) {
++                        gs_free_error GError *del_local = NULL;
++                        if (!nms_keyfile_crypto_dbus_delete(crypto_dbus->dbus_ctx, *p,
++                                                            &del_local)) {
++                            _LOGW("delete_connection_secrets: CRYPTO-DBUS Delete('%s') failed: %s",
++                                  *p, del_local->message);
++                            g_clear_error(&del_local);
++                        }
++                    }
++                }
++                g_strfreev(names);
++            } else {
++                g_clear_error(&local);
++            }
++        }
++
++        return TRUE;
++    }
++
++    return TRUE;
++}
+Index: network-manager/src/core/settings/plugins/keyfile/nms-keyfile-crypto.h
+===================================================================
+--- /dev/null
++++ network-manager/src/core/settings/plugins/keyfile/nms-keyfile-crypto.h
+@@ -0,0 +1,69 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++ */
++
++#ifndef __NMS_KEYFILE_CRYPTO_H__
++#define __NMS_KEYFILE_CRYPTO_H__
++
++#include <glib.h>
++#include "nm-connection.h"
++#include "nm-setting.h"
++#include "nm-setting-vpn.h"
++#include "nm-config.h"
++
++typedef struct _NMSKeyfileBackend NMSKeyfileBackend;
++
++typedef struct {
++    const char *name;
++
++    void (*cleanup)(NMSKeyfileBackend *backend);
++} NMSKeyfileBackendVtable;
++
++struct _NMSKeyfileBackend {
++    const NMSKeyfileBackendVtable *vtable;
++};
++
++typedef struct {
++    NMSKeyfileBackend *active_backend;
++    NMSKeyfileBackend *crypto_dbus_backend;
++    gboolean encryption_enabled;
++} NMSKeyfileCrypto;
++
++void nms_keyfile_crypto_init(NMSKeyfileCrypto *crypto, NMConfig *config);
++
++void nms_keyfile_crypto_cleanup(NMSKeyfileCrypto *crypto);
++
++/* Replace plaintext secrets with ENC:CRYPTO markers; returns collected secrets. */
++GPtrArray *nms_keyfile_crypto_replace_secrets(NMConnection *connection);
++
++gboolean nms_keyfile_crypto_store_secrets(NMSKeyfileCrypto *crypto,
++                                          NMConnection *connection,
++                                          const char *filename,
++                                          GPtrArray *secrets,
++                                          GError **error);
++
++gboolean nms_keyfile_crypto_decrypt_connection(NMSKeyfileCrypto *crypto,
++                                               NMConnection *connection,
++                                               const char *filename,
++                                               GError **error);
++
++gboolean nms_keyfile_crypto_decrypt_vpn_secrets(NMSKeyfileCrypto *crypto,
++                                                NMConnection *connection,
++                                                const char *filename,
++                                                GError **error);
++
++gboolean nms_keyfile_crypto_delete_connection_secrets(NMSKeyfileCrypto *crypto,
++                                                      const char *uuid,
++                                                      const char *filename);
++
++NMSKeyfileBackend *nms_keyfile_backend_crypto_dbus_new(void);
++
++static inline void
++nms_keyfile_backend_cleanup(NMSKeyfileBackend *backend)
++{
++    if (backend && backend->vtable && backend->vtable->cleanup)
++        backend->vtable->cleanup(backend);
++}
++
++#endif /* __NMS_KEYFILE_CRYPTO_H__ */
+Index: network-manager/src/core/settings/plugins/keyfile/nms-keyfile-plugin.c
+===================================================================
+--- network-manager.orig/src/core/settings/plugins/keyfile/nms-keyfile-plugin.c
++++ network-manager/src/core/settings/plugins/keyfile/nms-keyfile-plugin.c
+@@ -34,6 +34,7 @@
+ #include "nms-keyfile-writer.h"
+ #include "nms-keyfile-reader.h"
+ #include "nms-keyfile-utils.h"
++#include "nms-keyfile-crypto.h"
+ 
+ /*****************************************************************************/
+ 
+@@ -59,6 +60,8 @@ typedef struct {
+ 
+     NMSettUtilStorages storages;
+ 
++    NMSKeyfileCrypto crypto;
++
+ } NMSKeyfilePluginPrivate;
+ 
+ struct _NMSKeyfilePlugin {
+@@ -89,6 +92,122 @@ G_DEFINE_TYPE(NMSKeyfilePlugin, nms_keyf
+ 
+ /*****************************************************************************/
+ 
++static gboolean
++_crypto_writer_connection(NMSKeyfileCrypto               *crypto,
++                          NMConnection                   *connection,
++                          gboolean                        is_nm_generated,
++                          gboolean                        is_volatile,
++                          gboolean                        is_external,
++                          const char                     *shadowed_storage,
++                          gboolean                        shadowed_owned,
++                          const char                     *keyfile_dir,
++                          const char                     *profile_dir,
++                          const char                     *existing_path,
++                          gboolean                        existing_path_read_only,
++                          NMTernary                       force_rename,
++                          NMSKeyfileWriterAllowFilenameCb allow_filename_cb,
++                          gpointer                        allow_filename_user_data,
++                          char                          **out_path,
++                          NMConnection                  **out_reread,
++                          gboolean                       *out_reread_same,
++                          GError                        **error)
++{
++    gs_unref_object NMConnection *new_connection = NULL;
++    gs_free_error GError         *local          = NULL;
++    gs_unref_ptrarray GPtrArray  *secrets        = NULL;
++
++    if (!crypto->encryption_enabled || !crypto->active_backend) {
++        _LOGT("_crypto_writer_connection: encryption disabled, plaintext write, uuid=%s",
++              nm_connection_get_uuid(connection));
++        return nms_keyfile_writer_connection(connection,
++                                             is_nm_generated,
++                                             is_volatile,
++                                             is_external,
++                                             shadowed_storage,
++                                             shadowed_owned,
++                                             keyfile_dir,
++                                             profile_dir,
++                                             existing_path,
++                                             existing_path_read_only,
++                                             force_rename,
++                                             allow_filename_cb,
++                                             allow_filename_user_data,
++                                             out_path,
++                                             out_reread,
++                                             out_reread_same,
++                                             error);
++    }
++
++    new_connection = nm_simple_connection_new_clone(connection);
++
++    /* Replace plaintext secrets with ENC:CRYPTO markers. */
++    secrets = nms_keyfile_crypto_replace_secrets(new_connection);
++
++    /* Write the placeholder file and obtain out_path. */
++    if (!nms_keyfile_writer_connection(new_connection,
++                                       is_nm_generated,
++                                       is_volatile,
++                                       is_external,
++                                       shadowed_storage,
++                                       shadowed_owned,
++                                       keyfile_dir,
++                                       profile_dir,
++                                       existing_path,
++                                       existing_path_read_only,
++                                       force_rename,
++                                       allow_filename_cb,
++                                       allow_filename_user_data,
++                                       out_path,
++                                       out_reread,
++                                       out_reread_same,
++                                       error))
++        return FALSE;
++
++    /* Store plaintext secrets to D-Bus using SHA256(out_path:uuid) prefix. */
++    if (!nms_keyfile_crypto_store_secrets(crypto, connection, *out_path, secrets, &local)) {
++        _LOGW("commit: failed to store secrets to dbus for %s: %s, rewriting with plaintext",
++              *out_path,
++              local->message);
++
++        nm_clear_pointer(out_reread, g_object_unref);
++        nm_clear_pointer(out_path, g_free);
++
++        if (!nms_keyfile_writer_connection(connection,
++                                           is_nm_generated,
++                                           is_volatile,
++                                           is_external,
++                                           shadowed_storage,
++                                           shadowed_owned,
++                                           keyfile_dir,
++                                           profile_dir,
++                                           existing_path,
++                                           existing_path_read_only,
++                                           force_rename,
++                                           allow_filename_cb,
++                                           allow_filename_user_data,
++                                           out_path,
++                                           out_reread,
++                                           out_reread_same,
++                                           error))
++            return FALSE;
++
++        return TRUE;
++    }
++
++    /* Decrypt reread so the in-memory connection keeps plaintext secrets. */
++    if (out_reread && *out_reread && out_reread_same && !*out_reread_same) {
++        gs_free_error GError *local_error = NULL;
++
++        if (!nms_keyfile_crypto_decrypt_connection(crypto, *out_reread, *out_path, &local_error))
++            _LOGW("keyfile: failed to decrypt connection: %s",
++                  local_error ? local_error->message : "unknown error");
++    }
++
++    return TRUE;
++}
++
++/*****************************************************************************/
++
+ static const char *
+ _extra_flags_to_string(char    *str,
+                        gsize    str_len,
+@@ -388,6 +507,8 @@ _load_file(NMSKeyfilePlugin     *self,
+         return NULL;
+     }
+ 
++    nms_keyfile_crypto_decrypt_connection(&priv->crypto, connection, full_filename, NULL);
++
+     return nms_keyfile_storage_new_connection(self,
+                                               g_steal_pointer(&connection),
+                                               full_filename,
+@@ -780,7 +901,8 @@ nms_keyfile_plugin_add_connection(NMSKey
+     storage_type = !in_memory && priv->dirname_etc ? NMS_KEYFILE_STORAGE_TYPE_ETC
+                                                    : NMS_KEYFILE_STORAGE_TYPE_RUN;
+ 
+-    if (!nms_keyfile_writer_connection(
++    if (!_crypto_writer_connection(
++            &priv->crypto,
+             connection,
+             is_nm_generated,
+             is_volatile,
+@@ -925,7 +1047,8 @@ nms_keyfile_plugin_update_connection(NMS
+                             : NM_TERNARY_FALSE;
+     }
+ 
+-    if (!nms_keyfile_writer_connection(
++    if (!_crypto_writer_connection(
++            &priv->crypto,
+             connection,
+             is_nm_generated,
+             is_volatile,
+@@ -1079,6 +1202,8 @@ delete_connection(NMSettingsPlugin *plug
+           NM_PRINT_FMT_QUOTED(remove_from_disk_errmsg, ": ", remove_from_disk_errmsg, "", ""));
+ 
+     if (success) {
++        nms_keyfile_crypto_delete_connection_secrets(&priv->crypto, uuid, previous_filename);
++
+         nm_sett_util_storages_steal(&priv->storages, storage);
+         nms_keyfile_storage_destroy(storage);
+     }
+@@ -1311,6 +1436,8 @@ nms_keyfile_plugin_init(NMSKeyfilePlugin
+     nm_assert(!priv->dirname_libs[0] || priv->dirname_libs[0][0] == '/');
+     nm_assert(!priv->dirname_etc || priv->dirname_etc[0] == '/');
+     nm_assert(priv->dirname_run && priv->dirname_run[0] == '/');
++
++    nms_keyfile_crypto_init(&priv->crypto, priv->config);
+ }
+ 
+ static void
+@@ -1354,6 +1481,8 @@ dispose(GObject *object)
+     if (priv->config)
+         g_signal_handlers_disconnect_by_func(priv->config, config_changed_cb, object);
+ 
++    nms_keyfile_crypto_cleanup(&priv->crypto);
++
+     nm_sett_util_storages_clear(&priv->storages);
+ 
+     nm_clear_g_free(&priv->dirname_libs[0]);
+Index: network-manager/src/libnm-base/nm-config-base.h
+===================================================================
+--- network-manager.orig/src/libnm-base/nm-config-base.h
++++ network-manager/src/libnm-base/nm-config-base.h
+@@ -53,6 +53,14 @@
+ #define NM_CONFIG_KEYFILE_KEY_KEYFILE_UNMANAGED_DEVICES "unmanaged-devices"
+ #define NM_CONFIG_KEYFILE_KEY_KEYFILE_HOSTNAME          "hostname"
+ #define NM_CONFIG_KEYFILE_KEY_KEYFILE_RENAME            "rename"
++#define NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_TIMEOUT  "crypto-dbus-timeout"
++#define NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_SERVICE  "crypto-dbus-service"
++#define NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_PATH     "crypto-dbus-path"
++#define NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_INTERFACE "crypto-dbus-interface"
++#define NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_METHOD_SET "crypto-dbus-method-set"
++#define NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_METHOD_GET "crypto-dbus-method-get"
++#define NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_METHOD_DELETE "crypto-dbus-method-delete"
++#define NM_CONFIG_KEYFILE_KEY_KEYFILE_CRYPTO_DBUS_METHOD_LIST_NAME "crypto-dbus-method-list-name"
+ 
+ #define NM_CONFIG_KEYFILE_KEY_IFUPDOWN_MANAGED "managed"
+ 
+Index: network-manager/src/libnm-core-aux-intern/nm-common-macros.h
+===================================================================
+--- network-manager.orig/src/libnm-core-aux-intern/nm-common-macros.h
++++ network-manager/src/libnm-core-aux-intern/nm-common-macros.h
+@@ -26,6 +26,10 @@
+     "org.freedesktop.NetworkManager.settings.modify.hostname"
+ #define NM_AUTH_PERMISSION_SETTINGS_MODIFY_GLOBAL_DNS \
+     "org.freedesktop.NetworkManager.settings.modify.global-dns"
++#define NM_AUTH_PERMISSION_SETTINGS_GET_SECRETS \
++    "org.freedesktop.NetworkManager.settings.get-secrets"
++#define NM_AUTH_PERMISSION_SETTINGS_GET_SECRETS_OWN \
++    "org.freedesktop.NetworkManager.settings.get-secrets.own"
+ #define NM_AUTH_PERMISSION_RELOAD              "org.freedesktop.NetworkManager.reload"
+ #define NM_AUTH_PERMISSION_CHECKPOINT_ROLLBACK "org.freedesktop.NetworkManager.checkpoint-rollback"
+ #define NM_AUTH_PERMISSION_ENABLE_DISABLE_STATISTICS \
+Index: network-manager/src/libnm-core-aux-intern/nm-libnm-core-utils.c
+===================================================================
+--- network-manager.orig/src/libnm-core-aux-intern/nm-libnm-core-utils.c
++++ network-manager/src/libnm-core-aux-intern/nm-libnm-core-utils.c
+@@ -303,6 +303,9 @@ const char *const nm_auth_permission_nam
+         NM_AUTH_PERMISSION_SETTINGS_MODIFY_HOSTNAME,
+     [NM_CLIENT_PERMISSION_SETTINGS_MODIFY_OWN - 1]    = NM_AUTH_PERMISSION_SETTINGS_MODIFY_OWN,
+     [NM_CLIENT_PERMISSION_SETTINGS_MODIFY_SYSTEM - 1] = NM_AUTH_PERMISSION_SETTINGS_MODIFY_SYSTEM,
++    [NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS - 1] = NM_AUTH_PERMISSION_SETTINGS_GET_SECRETS,
++    [NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS_OWN - 1] =
++        NM_AUTH_PERMISSION_SETTINGS_GET_SECRETS_OWN,
+     [NM_CLIENT_PERMISSION_SLEEP_WAKE - 1]             = NM_AUTH_PERMISSION_SLEEP_WAKE,
+     [NM_CLIENT_PERMISSION_WIFI_SCAN - 1]              = NM_AUTH_PERMISSION_WIFI_SCAN,
+     [NM_CLIENT_PERMISSION_WIFI_SHARE_OPEN - 1]        = NM_AUTH_PERMISSION_WIFI_SHARE_OPEN,
+@@ -319,6 +322,8 @@ const NMClientPermission nm_auth_permiss
+     NM_CLIENT_PERMISSION_ENABLE_DISABLE_WWAN,
+     NM_CLIENT_PERMISSION_NETWORK_CONTROL,
+     NM_CLIENT_PERMISSION_RELOAD,
++    NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS,
++    NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS_OWN,
+     NM_CLIENT_PERMISSION_SETTINGS_MODIFY_GLOBAL_DNS,
+     NM_CLIENT_PERMISSION_SETTINGS_MODIFY_HOSTNAME,
+     NM_CLIENT_PERMISSION_SETTINGS_MODIFY_OWN,
+Index: network-manager/src/libnm-core-public/nm-dbus-interface.h
+===================================================================
+--- network-manager.orig/src/libnm-core-public/nm-dbus-interface.h
++++ network-manager/src/libnm-core-public/nm-dbus-interface.h
+@@ -1292,6 +1292,10 @@ typedef enum /*< flags >*/ {
+  * @NM_CLIENT_PERMISSION_ENABLE_DISABLE_CONNECTIVITY_CHECK: controls whether
+  *  connectivity check can be enabled or disabled
+  * @NM_CLIENT_PERMISSION_WIFI_SCAN: controls whether wifi scans can be performed
++ * @NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS: controls whether connection
++ *  secrets can be viewed
++ * @NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS_OWN: controls whether secrets
++ *  owned by the current user can be viewed
+  * @NM_CLIENT_PERMISSION_LAST: a reserved boundary value
+  *
+  * #NMClientPermission values indicate various permissions that NetworkManager
+@@ -1316,8 +1320,10 @@ typedef enum {
+     NM_CLIENT_PERMISSION_ENABLE_DISABLE_STATISTICS         = 15,
+     NM_CLIENT_PERMISSION_ENABLE_DISABLE_CONNECTIVITY_CHECK = 16,
+     NM_CLIENT_PERMISSION_WIFI_SCAN                         = 17,
++    NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS              = 18,
++    NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS_OWN          = 19,
+ 
+-    NM_CLIENT_PERMISSION_LAST = 17,
++    NM_CLIENT_PERMISSION_LAST = 19,
+ } NMClientPermission;
+ 
+ /**
+Index: network-manager/src/libnm-core-public/nm-dbus-types.xml
+===================================================================
+--- network-manager.orig/src/libnm-core-public/nm-dbus-types.xml
++++ network-manager/src/libnm-core-public/nm-dbus-types.xml
+@@ -2202,6 +2202,16 @@
+               <entry role="enum_member_value"><para>= <literal>17</literal></para><para></para></entry>
+               <entry role="enum_member_description"><para>controls whether wifi scans can be performed</para><para></para></entry>
+             </row>
++            <row role="constant">
++              <entry role="enum_member_name"><para>NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS</para><para></para></entry>
++              <entry role="enum_member_value"><para>= <literal>18</literal></para><para></para></entry>
++              <entry role="enum_member_description"><para>controls whether connection secrets can be viewed</para><para></para></entry>
++            </row>
++            <row role="constant">
++              <entry role="enum_member_name"><para>NM_CLIENT_PERMISSION_SETTINGS_GET_SECRETS_OWN</para><para></para></entry>
++              <entry role="enum_member_value"><para>= <literal>19</literal></para><para></para></entry>
++              <entry role="enum_member_description"><para>controls whether secrets owned by the current user can be viewed</para><para></para></entry>
++            </row>
+           </tbody>
+         </tgroup>
+       </informaltable>

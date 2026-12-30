@@ -16,3 +16,4 @@ uniontech006-add-preserve-dhcp.patch
 CVE-2026-10805.patch
 CVE-2026-19685.patch
 uniontech034-add-keyfile-crypto.patch
+uniontech035-fix-polkit-zh-locale.patch

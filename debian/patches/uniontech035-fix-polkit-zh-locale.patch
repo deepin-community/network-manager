@@ -1,0 +1,13 @@
+Index: network-manager/Makefile.am
+===================================================================
+--- network-manager.orig/Makefile.am
++++ network-manager/Makefile.am
+@@ -235,6 +235,8 @@ polkit_policy_DATA = $(dist_polkit_polic
+ 
+ $(polkit_policy_DATA): $(dist_polkit_policy_in_files)
+ 	$(AM_V_GEN)$(MSGFMT) --xml --template $< -d $(top_srcdir)/po -o $@
++	$(AM_V_GEN)sed -i -e 's/xml:lang="zh-Hans-CN"/xml:lang="zh_CN"/g' \
++	                 -e 's/xml:lang="zh-Hant-TW"/xml:lang="zh_TW"/g' $@
+ 
+ DISTCLEANFILES += $(polkit_policy_DATA)
+ 
